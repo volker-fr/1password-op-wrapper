@@ -18,4 +18,4 @@ check: ## Check required executables, GTK bindings, and GUI environment
 	exit $$status
 
 test: ## Run the offline unit tests
-	@PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s tests -p 'test_opread.py'
+	@PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest discover -s tests -p 'test_*.py'

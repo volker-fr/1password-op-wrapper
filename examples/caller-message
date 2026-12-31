@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Example for OPREAD_MESSAGE_HOOK (Linux): says which session, script and command are asking, and where.
+# Every "Label: value" line printed here is added to the request. Edit it to match your own setup.
+
+mask() { sed -E "s/((pass|token|secret|credential|api_?key)[^= ]*=)('[^']*'|\"[^\"]*\"|[^ '\"]+)/\1***/Ig"; }
+
+# /home/me/project/bin/tool -C /home/me/project -> tool -C project. URLs and op:// references are kept.
+shorten() { sed -E "s#(^|[ =\"'(;|&])(~|\.{1,2})?/([^][ \"'();|&<>]*/)?([^][ \"'();|&<>/]+)/?#\1\4#g"; }
+
+# Walk up the calling processes. Scripts are listed nearest first, without plain shells:
+# "aws-op-creds < aws < deploy.sh". The command is the one typed in Claude Code, else the direct caller.
+scripts="" command="" direct="" pid=$PPID
+while [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]]; do
+    { read -r name <"/proc/$pid/comm"; } 2>/dev/null || break
+    [[ $name == claude || $name == systemd || $name == tmux* ]] && break
+    mapfile -d '' -t argv <"/proc/$pid/cmdline"
+    line=$(tr '\0\n\t' '   ' <"/proc/$pid/cmdline")
+    # For an interpreter, name the script it runs.
+    [[ $name =~ ^(bash|sh|zsh|python|node|uv) && -f ${argv[1]} ]] && name=${argv[1]##*/}
+    if [[ ! $name =~ ^(op|op-wrapper\.py)$ ]]; then
+        [[ -z $direct ]] && direct=$line
+        # Claude Code runs: bash -c "source <snapshot> ... eval '<the command>' ... pwd -P ..."
+        if [[ -z $command && $line == *shell-snapshots* ]]; then
+            command=${line##*eval \'}
+            command=${command%%\' < /dev/null*}
+            command=${command%% && pwd -P*}
+            command=${command//"'\"'\"'"/"'"}
+        fi
+        [[ $name =~ ^(bash|sh|zsh|sudo|env|timeout)$ ]] || scripts+="${scripts:+ < }$name"
+    fi
+    pid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")
+done
+
+command=$(mask <<<"${command:-$direct}" | shorten)
+echo "Command: ${command:0:280}"
+
+# Claude Code keeps the session title in the session's transcript.
+if [[ -n $CLAUDE_CODE_SESSION_ID ]]; then
+    title=$(grep -hE '^\{"type":"(ai|custom)-title"' "$HOME"/.claude/projects/*/"$CLAUDE_CODE_SESSION_ID".jsonl 2>/dev/null |
+        tail -1 | jq -r '.customTitle // .aiTitle // empty')
+    echo "Claude session: ${title:-$CLAUDE_CODE_SESSION_ID}"
+fi
+
+# A tmux server keeps the ZELLIJ and STY variables of the place it was started from: ignore them there.
+if [[ -n $TMUX ]]; then
+    manager=""
+    # agent-manager keeps the readable session name in the tmux status line.
+    [[ -n $AGENT_MANAGER_SESSION_ID ]] &&
+        manager=$(tmux show-options -v -t "am_$AGENT_MANAGER_SESSION_ID" status-left 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')
+    if [[ -n $manager ]]; then
+        echo "Agent-manager: $manager"
+    else
+        echo "Tmux: $(tmux display-message -p -t "$TMUX_PANE" '#{session_name}:#{window_index} #{pane_title}')"
+    fi
+elif [[ -n $ZELLIJ_SESSION_NAME ]]; then
+    echo "Zellij: $ZELLIJ_SESSION_NAME"
+elif [[ -n $STY ]]; then
+    echo "Screen: ${STY#*.}"
+elif [[ -z $CLAUDE_CODE_SESSION_ID ]]; then
+    unit=$(grep -oE '[^/]+\.(service|scope)' /proc/self/cgroup | tail -1)
+    echo "Started by: ${unit:-$name}"
+fi
+
+echo "Script: ${scripts:-none, op was run directly}"
+echo "Folder: ${PWD/#$HOME/\~}"

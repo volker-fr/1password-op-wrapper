@@ -44,6 +44,70 @@ class OpreadTests(unittest.TestCase):
         self.op_resolver.start()
         self.addCleanup(self.op_resolver.stop)
 
+    def read_with_overlay(self, env, overlay_error=None):
+        """Return (output, overlay commands, overlay children, stopped children)."""
+        overlays, children, stopped = [], [], []
+
+        def popen(command, **_kwargs):
+            child = Child(0)
+            if command[1].endswith("overlay.py"):
+                if overlay_error:
+                    raise overlay_error
+                overlays.append(command)
+                children.append(child)
+            else:
+                child.communicate = lambda timeout=None: (b"secret", None)
+            return child
+
+        with mock.patch.object(opread.subprocess, "Popen", side_effect=popen), \
+             mock.patch.object(opread, "terminate_process_group",
+                               side_effect=lambda child, deadline=None: stopped.append(child)):
+            output = opread.read("op://vault/item/key", "backup", env=env)
+        return output, overlays, children, stopped
+
+    def test_overlay_is_off_by_default(self):
+        output, overlays, _, _ = self.read_with_overlay({})
+        self.assertEqual((output, overlays), (b"secret", []))
+
+    def test_overlay_shows_request_and_reason_and_is_stopped(self):
+        output, overlays, children, stopped = self.read_with_overlay({"OPREAD_OVERLAY": "1"})
+        self.assertEqual(output, b"secret")
+        self.assertEqual([command[2:] for command in overlays], [[str(os.getpid()), "READ SECRET: item > key (vault vault)", "backup"]])
+        self.assertIn(children[0], stopped)
+
+    def test_overlay_title_for_each_operation(self):
+        title = opread._overlay_title
+        self.assertEqual(title("read", "item/section/key", "op://v/item/section/key", None),
+                         "READ SECRET: item > section/key (vault v)")
+        self.assertEqual(title("item-get", "WHOLE ITEM: item", "item", "v"), "READ ITEM item (vault v)")
+        self.assertEqual(title("vault-list", "LIST VAULTS", None, None), "LIST VAULTS (names only)")
+
+    def test_overlay_rows(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        from lib.overlay import parse_rows
+        self.assertEqual(parse_rows("backup\nstep 2\nScript: a: b"),
+                         [("Reason", "backup"), ("", "step 2"), ("Script", "a: b")])
+
+    def test_overlay_config(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        from lib import overlay
+        rows = [("Reason", "a"), ("", "b"), ("Script", "s"), ("Folder", "f")]
+        self.assertEqual(overlay.customize("T", rows, ""), ("T", rows, 820, "top"))
+        text = "[card]\nwidth = 500\nposition = bottom-left\n[rows]\nScript = Asked by\nFolder =\n[wording]\nREAD = Read\n"
+        self.assertEqual(overlay.customize("READ x", rows, text),
+                         ("Read x", [("Asked by", "s"), ("Reason", "a"), ("", "b")], 500, "bottom-left"))
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.dict(os.environ, {"OPREAD_OVERLAY_CONFIG": directory}):
+            Path(directory, "overlay.ini").write_text("[card]\nwidth = wide\n")
+            title, shown, *place = overlay.load("T", "Script: s")
+        self.assertEqual((title, shown[0], shown[1][0], place), ("T", ("Script", "s"), "Config error", [820, "top"]))
+
+    def test_overlay_start_failure_does_not_fail_the_read(self):
+        output, _, _, _ = self.read_with_overlay({"OPREAD_OVERLAY": "1"}, OSError("no overlay"))
+        self.assertEqual(output, b"secret")
+
     def make_fake_op(self, directory, version="2.41.1", help_text="1Password CLI brings 1Password to your terminal."):
         executable = Path(directory) / "op"
         executable.write_text(
@@ -57,11 +121,45 @@ class OpreadTests(unittest.TestCase):
         executable.chmod(0o700)
         return executable
 
+    def test_queued_request_waits_for_the_earlier_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"XDG_RUNTIME_DIR": directory}
+            first, second = opread._ReadContext(), opread._ReadContext(timeout=0.2)
+            first.wait_turn(env)
+            with self.assertRaises(opread.OpreadTimeoutError):
+                second.wait_turn(env)
+            second.close()
+            first.close()
+            third = opread._ReadContext(timeout=5)
+            third.wait_turn(env)
+            third.close()
+
+    def test_queue_is_opt_in(self):
+        for env, turns in (({}, 0), ({"OPREAD_QUEUE": "1"}, 1)):
+            with self.subTest(env=env), \
+                 mock.patch.object(opread._ReadContext, "wait_turn") as wait_turn, \
+                 mock.patch.object(opread, "_run_gui_child", return_value=b"secret"):
+                self.assertEqual(opread.read("op://vault/item/key", env=env), b"secret")
+                self.assertEqual(wait_turn.call_count, turns)
+
     def test_resolver_finds_and_validates_path_selected_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = self.make_fake_op(directory)
             with mock.patch.dict(opread.os.environ, {"PATH": directory}, clear=False):
                 self.assertEqual(REAL_RESOLVE_OP(), (str(executable.resolve()), "2.41.1"))
+
+    def test_ids_are_shown_by_name_and_requested_by_id(self):
+        known, unknown = "a" * 26, "b" * 26
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "names"
+            names.write_text(f"# comment\n{known} AWS Access Key\n{unknown}\n")
+            env = {"OPREAD_NAMES": str(names)}
+            with mock.patch.object(opread, "_run_gui_child", return_value=b"secret") as run:
+                opread.read(f"op://vault/{known}/{unknown}", "backup", env=env)
+        args = run.call_args.args[1]
+        self.assertEqual(args[3:5], [f"op://vault/{known}/{unknown}", f"AWS Access Key/{unknown}: backup"])
+        self.assertEqual(opread.named(known, {"OPREAD_NAMES": "/nonexistent"}), known)
+        self.assertEqual(opread.named(known, {}), known)
 
     def test_resolver_rejects_impostor_with_plausible_version(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -69,6 +167,15 @@ class OpreadTests(unittest.TestCase):
             with mock.patch.dict(opread.os.environ, {"PATH": directory}, clear=False):
                 with self.assertRaisesRegex(RuntimeError, "not identified as 1Password"):
                     REAL_RESOLVE_OP()
+
+    def test_request_log_has_the_label_and_not_the_secret(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(opread, "_run_gui_child", return_value=b"top-secret-value"):
+            log = Path(directory) / "log"
+            for path in (log, log, Path(directory) / "missing" / "log"):
+                opread.read("op://vault/item/key", "backup", env={"OPREAD_LOG": str(path)})
+            self.assertRegex(log.read_text(), r"\A(\d{4}-\d\d-\d\d [\d:]{8} \[\d+\] item/key: backup\n){2}\Z")
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
     def test_resolver_reports_missing_cli(self):
         with mock.patch.dict(opread.os.environ, {"PATH": ""}, clear=False):
@@ -339,6 +446,77 @@ class OpreadTests(unittest.TestCase):
             self.assertEqual(popen.call_args.kwargs["env"]["OP_BIOMETRIC_UNLOCK_ENABLED"], "true")
             self.assertEqual(popen.call_args.kwargs["env"]["PYTHONHOME"], opread.select_python_runtime()[1])
             self.assertFalse(os.path.exists(created[0]))
+
+    def label_with_messages(self, env, reason="backup", hook=None):
+        """Return the label given to the GUI helper; hook is the body of a shell script."""
+        labels = []
+
+        def run_gui(_context, args, _env, *, inherit_stderr):
+            labels.append(args[4])
+            return b"secret"
+
+        with tempfile.TemporaryDirectory() as directory:
+            if hook is not None:
+                script = Path(directory) / "hook"
+                script.write_text("#!/bin/sh\n" + hook)
+                script.chmod(0o700)
+                env = {**env, "OPREAD_MESSAGE_HOOK": str(script)}
+            with mock.patch.object(opread, "_run_gui_child", side_effect=run_gui):
+                self.assertEqual(opread.read("op://vault/item/key", reason, env=env), b"secret")
+        return labels[0]
+
+    def test_message_follows_the_reason(self):
+        self.assertEqual(self.label_with_messages({}), "item/key: backup")
+        self.assertEqual(self.label_with_messages({"OPREAD_MESSAGE": "step 2"}), "item/key: backup | step 2")
+        self.assertEqual(self.label_with_messages({"OPREAD_MESSAGE": "step 2"}, reason=None), "item/key: step 2")
+
+    def test_short_label(self):
+        text = "nightly backup\nstep 2\nClaude session: Role cleanup\nScript: aws-op-creds < aws"
+        for template, given, expected in (
+            (opread.DEFAULT_LABEL, text, "item/key | nightly backup | Role cleanup"),
+            (opread.DEFAULT_LABEL, text + "\nCommand: aws s3 ls", "item/key | aws s3 ls | Role cleanup"),
+            (opread.DEFAULT_LABEL, "Script: deploy.sh", "item/key | deploy.sh"),
+            (opread.DEFAULT_LABEL, "Command: " + "x" * 500, "item/key | " + "x" * 49 + "\u2026"),
+            (opread.DEFAULT_LABEL, "", "item/key"),
+            ("{reason} ({claude_session})", text, "nightly backup (Role cleanup)"),
+            ("{unknown}", text, "item/key"),
+            ("{reason}", "{request}", "{request}"),
+        ):
+            with self.subTest(template=template, given=given):
+                self.assertEqual(opread.short_label(template, "item/key", given), expected)
+        self.assertEqual(len(opread.short_label("{request}", "x" * 500, "")), 160)
+
+    def test_label_template_applies_to_the_prompt_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory, "log")
+            env = {"OPREAD_MESSAGE": "step 2\nScript: deploy.sh", "OPREAD_LOG": str(log), "OPREAD_LABEL": "{script} wants {request}"}
+            self.assertEqual(self.label_with_messages(env), "deploy.sh wants item/key")
+            self.assertIn("item/key: backup | step 2 | Script: deploy.sh", log.read_text())
+
+    def test_message_hook_lines_follow_the_message(self):
+        label = self.label_with_messages({"OPREAD_MESSAGE": "step 2", "PATH": os.defpath}, hook="echo one; echo; echo two")
+        self.assertEqual(label, "item/key: backup | step 2 | one | two")
+
+    def test_message_is_bounded_and_cannot_disguise_the_label(self):
+        label = self.label_with_messages({"OPREAD_MESSAGE": "a\u202eb\x1bc\n" + "x" * 400 + "\n1" * 9})
+        self.assertEqual(label, "item/key: backup | abc | " + "x" * 300 + " | 1" * 6)
+
+    def test_broken_message_hook_does_not_fail_the_read(self):
+        self.assertEqual(self.label_with_messages({"OPREAD_MESSAGE_HOOK": "/nonexistent"}), "item/key: backup")
+        self.assertEqual(self.label_with_messages({}, hook="echo partial; exit 3"), "item/key: backup")
+        with mock.patch.object(opread, "_MESSAGE_HOOK_TIMEOUT", 0.2):
+            self.assertEqual(self.label_with_messages({"PATH": os.defpath}, hook="echo partial; sleep 30"), "item/key: backup")
+
+    def test_helper_uses_an_x11_window_in_its_own_session(self):
+        for given, expected in (({"DISPLAY": ":0"}, "x11"), ({}, None),
+                                ({"DISPLAY": ":0", "GDK_BACKEND": "wayland"}, "wayland")):
+            context = mock.Mock()
+            context.spawn.return_value.returncode = 0
+            context.collect.return_value = (b"value", b"")
+            opread._run_gui_child(context, ["helper"], dict(given), inherit_stderr=True)
+            options = context.spawn.call_args.kwargs
+            self.assertTrue(options["start_new_session"])
+            self.assertEqual(options["env"].get("GDK_BACKEND"), expected)
 
     @contextlib.contextmanager
     def fake_gui(self):
